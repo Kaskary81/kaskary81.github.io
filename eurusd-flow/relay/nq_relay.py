@@ -376,7 +376,10 @@ class Relay:
         self.hist_checked = 0
         self.loaded = set()  # UTC days read from the data folder
         self.caught_up = threading.Event()  # trades replay has reached real time
-        self.books = ["mbp-10", "mbp-1"]  # order book schemas, best first (plan may not include them)
+        # order book schemas, best first (plan may not include them). Top of book comes as tbbo (best bid / ask with
+        # each trade): every quote change (mbp-1) is 10x more data than a home connection keeps up with at the open
+        # (Databento "slow client ... skipped records", then the session drops); mbp-1 only if tbbo is not in the plan
+        self.books = ["mbp-10", "tbbo", "mbp-1"]
         self.book_i = 0
         self.last_ts = 0  # newest trade received (ns)
         self.last_rec = 0.0
@@ -626,7 +629,7 @@ class Relay:
                                 m = str(getattr(r, "msg", ""))
                                 c = getattr(r, "code", None)
                                 if getattr(c, "name", None) == "REPLAY_COMPLETED" or c == getattr(db.SystemCode, "REPLAY_COMPLETED", -1):
-                                    if "mbp" not in m.lower():  # the trades replay (the book has none)
+                                    if "mbp" not in m.lower() and "tbbo" not in m.lower():  # the trades replay (the book has none)
                                         log.info("Databento: trades replay done")
                                         self.caught_up.set()
                         except Exception:
@@ -634,7 +637,7 @@ class Relay:
 
                     client.add_callback(cb)
                     client.start()
-                    log.info("live: %s trades + %s (replay from %s UTC)", sym, {"mbp-10": "10-level book", "mbp-1": "top of book"}.get(book, "no book"),
+                    log.info("live: %s trades + %s (replay from %s UTC)", sym, {"mbp-10": "10-level book", "tbbo": "top of book (with each trade)", "mbp-1": "top of book"}.get(book, "no book"),
                              dt.datetime.fromtimestamp(start, dt.timezone.utc).strftime("%d %b %H:%M"))
                     self.db_ok = True
                     self.broadcast(self.hello())
