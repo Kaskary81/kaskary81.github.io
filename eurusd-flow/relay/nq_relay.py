@@ -78,13 +78,18 @@ def next_session_start(t_s):
     return int(dt.datetime(day.year, day.month, day.day, 18, 0, tzinfo=NY).timestamp())
 
 
+ROLL_DAYS = 4  # CME equity index roll date: the Monday before the third Friday of the expiry month
+
+
 def front_month(day=None):
-    """NQ front month, app rule: roll on the Thursday 8 days before expiry (third Friday of Mar/Jun/Sep/Dec),
-    i.e. from the start of Thursday's session (Wednesday 18:00 New York). day = session date."""
+    """NQ front month, CME rule (cmegroup.com equity index roll dates): the roll date is the Monday before the third
+    Friday of Mar/Jun/Sep/Dec, so the next contract leads from the session that opens Sunday 18:00 New York.
+    (Until Dec 2026 this used the older 'Thursday 8 days before expiry' rule: it moved to the thin next contract
+    4 days early.) day = session date."""
     day = day or session_day(clock())
     for y in (day.year, day.year + 1):
         for m, code in MONTHS:
-            if day < third_friday(y, m) - dt.timedelta(days=8):
+            if day < third_friday(y, m) - dt.timedelta(days=ROLL_DAYS):
                 return "NQ%s%d" % (code, y % 10)
     return "NQH%d" % ((day.year + 2) % 10)
 
@@ -467,12 +472,23 @@ class Relay:
             self.rolls = {}
 
     def roll_offset(self, rs):
-        """new - old price at the roll: last trade of each contract in the 30 minutes before 17:00 New York on the
-        day before the roll (4 h if one of them did not trade then). None while historical has not reached it."""
+        """new - old price at the roll: last trade of each contract in the 30 minutes before the last 17:00 New York
+        close before the roll (4 h if one of them did not trade then). The roll session opens Sunday 18:00, so that
+        close is Friday's: up to 3 days back. None while historical has not reached it."""
         import databento as db
         old = front_month(session_day(rs - 60))
         new = front_month(session_day(rs))
-        if self.hist_available() < rs - 3600:
+        # 17:00 New York of the weekdays before the roll session (local time: right across a daylight-saving change)
+        d0 = dt.datetime.fromtimestamp(rs, NY).date()
+        closes = []
+        for k in range(0, 6):
+            d = d0 - dt.timedelta(days=k)
+            if d.weekday() < 5:
+                c = int(dt.datetime(d.year, d.month, d.day, 17, 0, tzinfo=NY).timestamp())
+                if c < rs:
+                    closes.append(c)
+        closes = closes[:2]  # the last close before the roll, and the one before it (holiday)
+        if not closes or self.hist_available() < closes[0]:
             return None
         client = db.Historical(key=self.key)
 
@@ -484,12 +500,87 @@ class Relay:
                     px = r.price / 1e9
             return px
 
-        for back in (1800, 4 * 3600):
-            a, b = rs - 3600 - back, rs - 3600
-            po, pn = last(old, a, b), last(new, a, b)
-            if po and pn:
-                return [round((pn - po) / TICK) * TICK, old, new]
+        for c in closes:
+            for back in (1800, 4 * 3600):
+                a, b = c - back, c
+                po, pn = last(old, a, b), last(new, a, b)
+                if po and pn:
+                    return [round((pn - po) / TICK) * TICK, old, new]
         return None
+
+    def drop_wrong_rolls(self):
+        """a roll stored by the older rule ('Thursday 8 days before expiry': session from Wednesday 18:00 New York)
+        on a day that is no roll now (Dec 2026: Wed 9 Dec instead of Sun 13 Dec). The minutes, prints and fills stored
+        from then up to the real roll are from the thin next contract: they are dropped (memory and day files) and
+        downloaded again for the right contract. Any other unexpected entry is only removed from rolls.json."""
+        now = int(clock())
+        good = set(self.roll_starts())
+        bad = [rs for rs in self.rolls if rs not in good and not (front_month(session_day(rs)) == self.rolls[rs][2]
+                                                                    and front_month(session_day(rs - 60)) == self.rolls[rs][1])]
+        if not bad:
+            return
+        clear = []
+        for rs in sorted(bad):
+            old, new = self.rolls[rs][1], self.rolls[rs][2]
+            m = re.fullmatch(r"NQ([HMUZ])(\d)", old or "")
+            real = None
+            if m and re.fullmatch(r"NQ[HMUZ]\d", new or ""):
+                mo = {"H": 3, "M": 6, "U": 9, "Z": 12}[m.group(1)]
+                y = session_day(rs).year
+                y = y - (y % 10) + int(m.group(2))
+                tf = third_friday(y, mo)
+                # older rule: next contract from the session of the Thursday 8 days before expiry; the real roll is
+                # the session of the Monday before expiry (opens Sunday 18:00 New York)
+                if session_day(rs) == tf - dt.timedelta(days=8) and front_month(tf - dt.timedelta(days=ROLL_DAYS)) == new \
+                        and front_month(tf - dt.timedelta(days=ROLL_DAYS + 1)) == old:
+                    p = tf - dt.timedelta(days=ROLL_DAYS + 1)
+                    real = int(dt.datetime(p.year, p.month, p.day, 18, 0, tzinfo=NY).timestamp())
+            if real is None:
+                log.warning("rolls.json: entry %s %s -> %s is not a roll date: removed (no data changed)",
+                            dt.datetime.fromtimestamp(rs, dt.timezone.utc).strftime("%d %b %Y %H:%M UTC"), old, new)
+                continue
+            clear.append((rs, min(real, now + 3600), real, old, new))
+        for rs in bad:
+            del self.rolls[rs]
+        # rolls.json first: if it cannot be written, nothing is deleted (no second clean-up of data downloaded again)
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            tmp = os.path.join(self.folder, "rolls.json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({str(k): v for k, v in self.rolls.items()}, f)
+            os.replace(tmp, os.path.join(self.folder, "rolls.json"))
+        except OSError as e:
+            log.error("rolls.json could not be written (%s): wrong contract roll kept, stored data not changed", e)
+            return
+        for rs, end, real, old, new in clear:
+            if end <= rs:
+                continue
+            days = sorted({utc_day(t) for t in range(rs, end, 3600)} | {utc_day(end - 1)})
+            for d in days:  # the whole of each day is in memory before it is written again
+                if d not in self.loaded:
+                    self.loaded.add(d)
+                    self.st.load_day(self.folder, d)
+            self.st.clear(rs, end)
+            for d in days:
+                self.st.save_day(self.folder, d)
+                d0 = day_start(d)
+                with self.st.lock:
+                    left = any(d0 <= t < d0 + 86400 for t in self.st.bars) or any(b > d0 and a < d0 + 86400 for a, b in self.st.cov)
+                if not left:  # nothing left in that day: its old file goes (downloaded again when asked)
+                    try:
+                        os.remove(os.path.join(self.folder, d + ".json.gz"))
+                    except OSError:
+                        pass
+                self.cloud_days.discard(d)  # copied to the phone server again with the right contract
+            log.warning("contract roll %s -> %s was stored for %s by the older rule; CME rolls on %s. Data from then dropped and downloaded again for %s",
+                        old, new, dt.datetime.fromtimestamp(rs, NY).strftime("%a %d %b %H:%M"),
+                        dt.datetime.fromtimestamp(real, NY).strftime("%a %d %b %H:%M New York"), old)
+        if clear and self.cloud:
+            try:
+                with open(os.path.join(self.folder, "cloud-days.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(sorted(self.cloud_days)))
+            except OSError:
+                pass
 
     def update_rolls(self):
         """work out the offsets still missing; True when one was added."""
@@ -1048,6 +1139,7 @@ class Relay:
             self.loaded.add(d)
             self.st.load_day(self.folder, d)
         self.cloud_start()
+        self.drop_wrong_rolls()
         for d in (utc_day(now - 86400), utc_day(now)):
             self.cloud_mark(d)
         if self.args.mock:
